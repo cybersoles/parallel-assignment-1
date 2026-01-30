@@ -1,0 +1,5 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     '/Users/johnroehsler/Documents/Spring Semester 2026/Parallel Programming/taskTwo'
+relocations:     []
+...
