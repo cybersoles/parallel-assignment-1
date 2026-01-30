@@ -1,324 +1,423 @@
+// John Roehsler 
+// CS 4522
+// Project 1 - Task Two
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <math.h>
 #include <time.h>
 #include <sys/time.h>
-#include <math.h>
 
-#define STRASSEN_THRESHOLD 128  // Switch to standard mult below this size
+#define ALIGNMENT 64
+#define STRASSEN_THRESHOLD 128
+#define CW_THRESHOLD 128
+#define ABS_EPS 1e-8
+#define REL_EPS 1e-8
 
-// --- Memory Management ---
-
-double** allocate_matrix(int rows, int cols) {
-    double** matrix = (double**)malloc(rows * sizeof(double*));
-    if (matrix == NULL) {
-        fprintf(stderr, "Error: Memory allocation failed for matrix rows\n");
-        exit(EXIT_FAILURE);
-    }
-    
-    for (int i = 0; i < rows; i++) {
-        matrix[i] = (double*)malloc(cols * sizeof(double));
-        if (matrix[i] == NULL) {
-            fprintf(stderr, "Error: Memory allocation failed for matrix column %d\n", i);
-            exit(EXIT_FAILURE);
-        }
-    }
-    return matrix;
-}
-
-void free_matrix(double** matrix, int rows) {
-    for (int i = 0; i < rows; i++) {
-        free(matrix[i]);
-    }
-    free(matrix);
-}
-
-// --- Initialization ---
-
-void initialize_matrix_random(double** matrix, int rows, int cols) {
-    for (int i = 0; i < rows; i++) {
-        for (int j = 0; j < cols; j++) {
-            matrix[i][j] = (double)rand() / RAND_MAX;
-        }
-    }
-}
-
-void initialize_matrix_zero(double** matrix, int rows, int cols) {
-    for (int i = 0; i < rows; i++) {
-        for (int j = 0; j < cols; j++) {
-            matrix[i][j] = 0.0;
-        }
-    }
-}
-
-// --- Helper Utilities ---
-
-double get_time() {
+// Timing
+static double wall_time() {
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    return tv.tv_sec + tv.tv_usec * 1e-6;
+    return (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
 }
 
-int validate_dimensions(int M, int N, int K) {
-    // Increased upper limit to 8192 for Task 2 requirements
-    if (M < 16 || M > 8192 || N < 16 || N > 8192 || K < 16 || K > 8192) {
-        fprintf(stderr, "Error: Matrix dimensions must be between 16 and 8192\n");
-        return 0;
+// Memory allocation
+static void* aligned_malloc(size_t bytes) {
+    void* p = NULL;
+    if (posix_memalign(&p, ALIGNMENT, bytes) != 0) return NULL;
+    return p;
+}
+
+static double* alloc_mat(int n) {
+    size_t bytes = (size_t)n * (size_t)n * sizeof(double);
+    double* A = (double*)aligned_malloc(bytes);
+    if (!A) {
+        fprintf(stderr, "Memory allocation failed\n");
+        exit(EXIT_FAILURE);
     }
-    // Strassen implementation here assumes square matrices of power of 2 for simplicity
-    if (M != N || N != K) {
-        fprintf(stderr, "Warning: Strassen implementation is optimized for Square matrices.\n");
+    return A;
+}
+
+static void zero_mat(double* A, int n) {
+    memset(A, 0, (size_t)n * (size_t)n * sizeof(double));
+}
+
+static inline int next_power_of_2(int x) {
+    int p = 1;
+    while (p < x) p <<= 1;
+    return p;
+}
+
+static inline size_t IDX(int i, int j, int ld) {
+    return (size_t)i * (size_t)ld + (size_t)j;
+}
+
+static void init_random(double* A, int n) {
+    for (int i = 0; i < n*n; i++) {
+        A[i] = (double)rand() / (double)RAND_MAX;
+    }
+}
+
+static int check_correctness(const double* Cref, const double* C, int n) {
+    for (int i = 0; i < n*n; i++) {
+        double a = Cref[i];
+        double b = C[i];
+        double diff = fabs(a - b);
+        double tol = ABS_EPS + REL_EPS * fmax(fabs(a), fabs(b));
+        if (diff > tol) return 0;
     }
     return 1;
 }
 
-// Verification Function (Task 2 Requirement)
-int check_correctness(double** C_std, double** C_opt, int M, int K) {
-    double epsilon = 1e-9;
-    for (int i = 0; i < M; i++) {
-        for (int j = 0; j < K; j++) {
-            if (fabs(C_std[i][j] - C_opt[i][j]) > epsilon) {
-                printf("Mismatch at [%d][%d]: %f vs %f\n", i, j, C_std[i][j], C_opt[i][j]);
-                return 0; // False
-            }
-        }
-    }
-    return 1; // True
-}
-
-// --- Arithmetic Operations for Strassen ---
-
-// C = A + B
-void add_matrices(double** A, double** B, double** C, int size) {
-    for (int i = 0; i < size; i++) {
-        for (int j = 0; j < size; j++) {
-            C[i][j] = A[i][j] + B[i][j];
-        }
+// Block operations
+static void add_block(const double* A, int lda, const double* B, int ldb,
+                      double* C, int ldc, int n) {
+    for (int i = 0; i < n; i++) {
+        const double* ar = A + (size_t)i * lda;
+        const double* br = B + (size_t)i * ldb;
+        double* cr = C + (size_t)i * ldc;
+        for (int j = 0; j < n; j++) cr[j] = ar[j] + br[j];
     }
 }
 
-// C = A - B
-void sub_matrices(double** A, double** B, double** C, int size) {
-    for (int i = 0; i < size; i++) {
-        for (int j = 0; j < size; j++) {
-            C[i][j] = A[i][j] - B[i][j];
-        }
+static void sub_block(const double* A, int lda, const double* B, int ldb,
+                      double* C, int ldc, int n) {
+    for (int i = 0; i < n; i++) {
+        const double* ar = A + (size_t)i * lda;
+        const double* br = B + (size_t)i * ldb;
+        double* cr = C + (size_t)i * ldc;
+        for (int j = 0; j < n; j++) cr[j] = ar[j] - br[j];
     }
 }
 
-// Standard (Naive) Matrix Multiplication
-void matrix_multiply_standard(double** A, double** B, double** C, int M, int N, int K) {
-    for (int i = 0; i < M; i++) {
-        for (int j = 0; j < K; j++) {
-            C[i][j] = 0.0;
-            for (int n = 0; n < N; n++) {
-                C[i][j] += A[i][n] * B[n][j];
+// GEMM
+static void gemm_ikj(const double* A, const double* B, double* C, int n) {
+    zero_mat(C, n);
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < n; k++) {
+            double aik = A[IDX(i,k,n)];
+            const double* bk = B + (size_t)k * n;
+            double* ci = C + (size_t)i * n;
+            for (int j = 0; j < n; j++) {
+                ci[j] += aik * bk[j];
             }
         }
     }
 }
 
-// --- Strassen Implementation ---
+static void gemm_block(const double* A, int lda, const double* B, int ldb,
+                       double* C, int ldc, int n) {
+    for (int i = 0; i < n; i++) {
+        double* cr = C + (size_t)i * ldc;
+        for (int j = 0; j < n; j++) cr[j] = 0.0;
+    }
 
-void strassen_recursive(double** A, double** B, double** C, int n) {
-    // Base Case: Use standard multiplication for small matrices to avoid recursion overhead
+    for (int i = 0; i < n; i++) {
+        double* cr = C + (size_t)i * ldc;
+        for (int k = 0; k < n; k++) {
+            double aik = A[IDX(i,k,lda)];
+            const double* br = B + (size_t)k * ldb;
+            for (int j = 0; j < n; j++) cr[j] += aik * br[j];
+        }
+    }
+}
+
+// Strassen Algorithm
+static void strassen_rec(const double* A, int lda, const double* B, int ldb,
+                         double* C, int ldc, int n) {
     if (n <= STRASSEN_THRESHOLD) {
-        matrix_multiply_standard(A, B, C, n, n, n);
+        gemm_block(A, lda, B, ldb, C, ldc, n);
         return;
     }
 
-    int new_size = n / 2;
+    int m = n / 2;
 
-    // Allocate sub-matrices
-    double** A11 = allocate_matrix(new_size, new_size);
-    double** A12 = allocate_matrix(new_size, new_size);
-    double** A21 = allocate_matrix(new_size, new_size);
-    double** A22 = allocate_matrix(new_size, new_size);
-    
-    double** B11 = allocate_matrix(new_size, new_size);
-    double** B12 = allocate_matrix(new_size, new_size);
-    double** B21 = allocate_matrix(new_size, new_size);
-    double** B22 = allocate_matrix(new_size, new_size);
-    
-    double** C11 = allocate_matrix(new_size, new_size);
-    double** C12 = allocate_matrix(new_size, new_size);
-    double** C21 = allocate_matrix(new_size, new_size);
-    double** C22 = allocate_matrix(new_size, new_size);
+    const double* A11 = A;
+    const double* A12 = A + m;
+    const double* A21 = A + (size_t)m * lda;
+    const double* A22 = A + (size_t)m * lda + m;
 
-    // Allocate helper matrices for Strassen formulas
-    double** M1 = allocate_matrix(new_size, new_size);
-    double** M2 = allocate_matrix(new_size, new_size);
-    double** M3 = allocate_matrix(new_size, new_size);
-    double** M4 = allocate_matrix(new_size, new_size);
-    double** M5 = allocate_matrix(new_size, new_size);
-    double** M6 = allocate_matrix(new_size, new_size);
-    double** M7 = allocate_matrix(new_size, new_size);
-    
-    double** TempA = allocate_matrix(new_size, new_size);
-    double** TempB = allocate_matrix(new_size, new_size);
+    const double* B11 = B;
+    const double* B12 = B + m;
+    const double* B21 = B + (size_t)m * ldb;
+    const double* B22 = B + (size_t)m * ldb + m;
 
-    // Divide matrices into 4 sub-matrices
-    for (int i = 0; i < new_size; i++) {
-        for (int j = 0; j < new_size; j++) {
-            A11[i][j] = A[i][j];
-            A12[i][j] = A[i][j + new_size];
-            A21[i][j] = A[i + new_size][j];
-            A22[i][j] = A[i + new_size][j + new_size];
+    double* C11 = C;
+    double* C12 = C + m;
+    double* C21 = C + (size_t)m * ldc;
+    double* C22 = C + (size_t)m * ldc + m;
 
-            B11[i][j] = B[i][j];
-            B12[i][j] = B[i][j + new_size];
-            B21[i][j] = B[i + new_size][j];
-            B22[i][j] = B[i + new_size][j + new_size];
-        }
+    double* T1 = alloc_mat(m);
+    double* T2 = alloc_mat(m);
+    double* M1 = alloc_mat(m);
+    double* M2 = alloc_mat(m);
+    double* M3 = alloc_mat(m);
+    double* M4 = alloc_mat(m);
+    double* M5 = alloc_mat(m);
+    double* M6 = alloc_mat(m);
+    double* M7 = alloc_mat(m);
+
+    add_block(A11, lda, A22, lda, T1, m, m);
+    add_block(B11, ldb, B22, ldb, T2, m, m);
+    strassen_rec(T1, m, T2, m, M1, m, m);
+
+    add_block(A21, lda, A22, lda, T1, m, m);
+    strassen_rec(T1, m, B11, ldb, M2, m, m);
+
+    sub_block(B12, ldb, B22, ldb, T2, m, m);
+    strassen_rec(A11, lda, T2, m, M3, m, m);
+
+    sub_block(B21, ldb, B11, ldb, T2, m, m);
+    strassen_rec(A22, lda, T2, m, M4, m, m);
+
+    add_block(A11, lda, A12, lda, T1, m, m);
+    strassen_rec(T1, m, B22, ldb, M5, m, m);
+
+    sub_block(A21, lda, A11, lda, T1, m, m);
+    add_block(B11, ldb, B12, ldb, T2, m, m);
+    strassen_rec(T1, m, T2, m, M6, m, m);
+
+    sub_block(A12, lda, A22, lda, T1, m, m);
+    add_block(B21, ldb, B22, ldb, T2, m, m);
+    strassen_rec(T1, m, T2, m, M7, m, m);
+
+    for (int i = 0; i < m; i++) {
+        double* c = C11 + (size_t)i * ldc;
+        double* m1 = M1 + (size_t)i * m;
+        double* m4 = M4 + (size_t)i * m;
+        double* m5 = M5 + (size_t)i * m;
+        double* m7 = M7 + (size_t)i * m;
+        for (int j = 0; j < m; j++) c[j] = m1[j] + m4[j] - m5[j] + m7[j];
     }
 
-    // Strassen Formulas:
-    
-    // M1 = (A11 + A22) * (B11 + B22)
-    add_matrices(A11, A22, TempA, new_size);
-    add_matrices(B11, B22, TempB, new_size);
-    strassen_recursive(TempA, TempB, M1, new_size);
-
-    // M2 = (A21 + A22) * B11
-    add_matrices(A21, A22, TempA, new_size);
-    strassen_recursive(TempA, B11, M2, new_size);
-
-    // M3 = A11 * (B12 - B22)
-    sub_matrices(B12, B22, TempB, new_size);
-    strassen_recursive(A11, TempB, M3, new_size);
-
-    // M4 = A22 * (B21 - B11)
-    sub_matrices(B21, B11, TempB, new_size);
-    strassen_recursive(A22, TempB, M4, new_size);
-
-    // M5 = (A11 + A12) * B22
-    add_matrices(A11, A12, TempA, new_size);
-    strassen_recursive(TempA, B22, M5, new_size);
-
-    // M6 = (A21 - A11) * (B11 + B12)
-    sub_matrices(A21, A11, TempA, new_size);
-    add_matrices(B11, B12, TempB, new_size);
-    strassen_recursive(TempA, TempB, M6, new_size);
-
-    // M7 = (A12 - A22) * (B21 + B22)
-    sub_matrices(A12, A22, TempA, new_size);
-    add_matrices(B21, B22, TempB, new_size);
-    strassen_recursive(TempA, TempB, M7, new_size);
-
-    // Calculate Final C Quadrants
-    // C11 = M1 + M4 - M5 + M7
-    add_matrices(M1, M4, TempA, new_size);
-    sub_matrices(TempA, M5, TempB, new_size);
-    add_matrices(TempB, M7, C11, new_size);
-
-    // C12 = M3 + M5
-    add_matrices(M3, M5, C12, new_size);
-
-    // C21 = M2 + M4
-    add_matrices(M2, M4, C21, new_size);
-
-    // C22 = M1 - M2 + M3 + M6
-    sub_matrices(M1, M2, TempA, new_size);
-    add_matrices(TempA, M3, TempB, new_size);
-    add_matrices(TempB, M6, C22, new_size);
-
-    // Combine quadrants back into C
-    for (int i = 0; i < new_size; i++) {
-        for (int j = 0; j < new_size; j++) {
-            C[i][j] = C11[i][j];
-            C[i][j + new_size] = C12[i][j];
-            C[i + new_size][j] = C21[i][j];
-            C[i + new_size][j + new_size] = C22[i][j];
-        }
+    for (int i = 0; i < m; i++) {
+        double* c = C12 + (size_t)i * ldc;
+        double* m3 = M3 + (size_t)i * m;
+        double* m5 = M5 + (size_t)i * m;
+        for (int j = 0; j < m; j++) c[j] = m3[j] + m5[j];
     }
 
-    // Free all allocated memory
-    free_matrix(A11, new_size); free_matrix(A12, new_size);
-    free_matrix(A21, new_size); free_matrix(A22, new_size);
-    free_matrix(B11, new_size); free_matrix(B12, new_size);
-    free_matrix(B21, new_size); free_matrix(B22, new_size);
-    free_matrix(C11, new_size); free_matrix(C12, new_size);
-    free_matrix(C21, new_size); free_matrix(C22, new_size);
-    free_matrix(M1, new_size); free_matrix(M2, new_size);
-    free_matrix(M3, new_size); free_matrix(M4, new_size);
-    free_matrix(M5, new_size); free_matrix(M6, new_size);
-    free_matrix(M7, new_size);
-    free_matrix(TempA, new_size); free_matrix(TempB, new_size);
+    for (int i = 0; i < m; i++) {
+        double* c = C21 + (size_t)i * ldc;
+        double* m2 = M2 + (size_t)i * m;
+        double* m4 = M4 + (size_t)i * m;
+        for (int j = 0; j < m; j++) c[j] = m2[j] + m4[j];
+    }
+
+    for (int i = 0; i < m; i++) {
+        double* c = C22 + (size_t)i * ldc;
+        double* m1 = M1 + (size_t)i * m;
+        double* m2 = M2 + (size_t)i * m;
+        double* m3 = M3 + (size_t)i * m;
+        double* m6 = M6 + (size_t)i * m;
+        for (int j = 0; j < m; j++) c[j] = m1[j] - m2[j] + m3[j] + m6[j];
+    }
+
+    free(T1); free(T2);
+    free(M1); free(M2); free(M3); free(M4); free(M5); free(M6); free(M7);
 }
 
-// Wrapper for Strassen (handles padding if necessary, though simplistic here)
-void matrix_multiply_strassen(double** A, double** B, double** C, int N) {
-    strassen_recursive(A, B, C, N);
+// CW
+static void cw_rec(const double* A, int lda, const double* B, int ldb,
+                   double* C, int ldc, int n) {
+    if (n <= CW_THRESHOLD) {
+        gemm_block(A, lda, B, ldb, C, ldc, n);
+        return;
+    }
+
+    int m = n / 2;
+
+    const double* A11 = A;
+    const double* A12 = A + m;
+    const double* A21 = A + (size_t)m * lda;
+    const double* A22 = A + (size_t)m * lda + m;
+
+    const double* B11 = B;
+    const double* B12 = B + m;
+    const double* B21 = B + (size_t)m * ldb;
+    const double* B22 = B + (size_t)m * ldb + m;
+
+    double* C11 = C;
+    double* C12 = C + m;
+    double* C21 = C + (size_t)m * ldc;
+    double* C22 = C + (size_t)m * ldc + m;
+
+    double* S1 = alloc_mat(m);
+    double* S2 = alloc_mat(m);
+    double* S3 = alloc_mat(m);
+    double* S4 = alloc_mat(m);
+
+    double* T1 = alloc_mat(m);
+    double* T2 = alloc_mat(m);
+    double* T3 = alloc_mat(m);
+    double* T4 = alloc_mat(m);
+
+    double* M1 = alloc_mat(m);
+    double* M2 = alloc_mat(m);
+    double* M3 = alloc_mat(m);
+    double* M4 = alloc_mat(m);
+    double* M5 = alloc_mat(m);
+    double* M6 = alloc_mat(m);
+    double* M7 = alloc_mat(m);
+
+    double* U2 = alloc_mat(m);
+    double* U3 = alloc_mat(m);
+    double* U4 = alloc_mat(m);
+
+    add_block(A21, lda, A22, lda, S1, m, m);
+    sub_block(S1, m, A11, lda, S2, m, m);
+    sub_block(A11, lda, A21, lda, S3, m, m);
+    sub_block(A12, lda, S2, m, S4, m, m);
+
+    sub_block(B12, ldb, B11, ldb, T1, m, m);
+    sub_block(B22, ldb, T1, m, T2, m, m);
+    sub_block(B22, ldb, B12, ldb, T3, m, m);
+    sub_block(T2, m, B21, ldb, T4, m, m);
+
+    cw_rec(A11, lda, B11, ldb, M1, m, m);
+    cw_rec(A12, lda, B21, ldb, M2, m, m);
+    cw_rec(S4, m, B22, ldb, M3, m, m);
+    cw_rec(A22, lda, T4, m, M4, m, m);
+    cw_rec(S1, m, T1, m, M5, m, m);
+    cw_rec(S2, m, T2, m, M6, m, m);
+    cw_rec(S3, m, T3, m, M7, m, m);
+
+    add_block(M1, m, M6, m, U2, m, m);
+    add_block(U2, m, M7, m, U3, m, m);
+    add_block(U2, m, M5, m, U4, m, m);
+
+    add_block(M1, m, M2, m, C11, ldc, m);
+    add_block(U4, m, M3, m, C12, ldc, m);
+    sub_block(U3, m, M4, m, C21, ldc, m);
+    add_block(U3, m, M5, m, C22, ldc, m);
+
+    free(S1); free(S2); free(S3); free(S4);
+    free(T1); free(T2); free(T3); free(T4);
+    free(M1); free(M2); free(M3); free(M4); free(M5); free(M6); free(M7);
+    free(U2); free(U3); free(U4);
 }
 
-int main(int argc, char* argv[]) {
-    int size = 1024; // Default
-    
-    // Parse arguments
+// Padding wrappers
+static void run_strassen(const double* A, const double* B, double* C, int n) {
+    int p = next_power_of_2(n);
+    if (p == n) {
+        strassen_rec(A, n, B, n, C, n, n);
+        return;
+    }
+    double* Ap = alloc_mat(p);
+    double* Bp = alloc_mat(p);
+    double* Cp = alloc_mat(p);
+    zero_mat(Ap, p);
+    zero_mat(Bp, p);
+
+    for (int i = 0; i < n; i++) {
+        memcpy(Ap + (size_t)i * p, A + (size_t)i * n, (size_t)n * sizeof(double));
+        memcpy(Bp + (size_t)i * p, B + (size_t)i * n, (size_t)n * sizeof(double));
+    }
+
+    strassen_rec(Ap, p, Bp, p, Cp, p, p);
+
+    for (int i = 0; i < n; i++) {
+        memcpy(C + (size_t)i * n, Cp + (size_t)i * p, (size_t)n * sizeof(double));
+    }
+
+    free(Ap); free(Bp); free(Cp);
+}
+
+static void run_cw(const double* A, const double* B, double* C, int n) {
+    int p = next_power_of_2(n);
+    if (p == n) {
+        cw_rec(A, n, B, n, C, n, n);
+        return;
+    }
+    double* Ap = alloc_mat(p);
+    double* Bp = alloc_mat(p);
+    double* Cp = alloc_mat(p);
+    zero_mat(Ap, p);
+    zero_mat(Bp, p);
+
+    for (int i = 0; i < n; i++) {
+        memcpy(Ap + (size_t)i * p, A + (size_t)i * n, (size_t)n * sizeof(double));
+        memcpy(Bp + (size_t)i * p, B + (size_t)i * n, (size_t)n * sizeof(double));
+    }
+
+    cw_rec(Ap, p, Bp, p, Cp, p, p);
+
+    for (int i = 0; i < n; i++) {
+        memcpy(C + (size_t)i * n, Cp + (size_t)i * p, (size_t)n * sizeof(double));
+    }
+
+    free(Ap); free(Bp); free(Cp);
+}
+
+int main(int argc, char** argv) {
+    int sizes_default[] = {1024, 2048, 4096, 8192};
+    int sizes[4];
+    int num = 4;
+
+    for (int i = 0; i < 4; i++) sizes[i] = sizes_default[i];
+
     if (argc == 2) {
-        size = atoi(argv[1]);
-    } else {
-        printf("Usage: %s <Matrix Size>\n", argv[0]);
-        printf("Running with default size: %d\n", size);
+        int n = atoi(argv[1]);
+        if (n >= 64 && n <= 8192) {
+            sizes[0] = n;
+            num = 1;
+        }
     }
 
-    if (!validate_dimensions(size, size, size)) {
-        return EXIT_FAILURE;
+    srand((unsigned)time(NULL));
+
+    double gemm_times[4] = {0};
+    double strassen_times[4] = {0};
+    double cw_times[4] = {0};
+
+    for (int t = 0; t < num; t++) {
+        int n = sizes[t];
+        
+        printf("n = %d\n", n);
+
+        double* A = alloc_mat(n);
+        double* B = alloc_mat(n);
+        double* Cg = alloc_mat(n);
+        double* Cs = alloc_mat(n);
+        double* Cw = alloc_mat(n);
+
+        init_random(A, n);
+        init_random(B, n);
+
+        double start;
+
+        start = wall_time();
+        gemm_ikj(A, B, Cg, n);
+        gemm_times[t] = wall_time() - start;
+
+        start = wall_time();
+        run_strassen(A, B, Cs, n);
+        strassen_times[t] = wall_time() - start;
+
+        start = wall_time();
+        run_cw(A, B, Cw, n);
+        cw_times[t] = wall_time() - start;
+
+        int okS = check_correctness(Cg, Cs, n);
+        int okW = check_correctness(Cg, Cw, n);
+
+        printf("strassen: %s\n", okS ? "pass" : "fail");
+        printf("cw: %s\n", okW ? "pass" : "fail");
+
+        free(A); free(B); free(Cg); free(Cs); free(Cw);
     }
 
-    printf("Benchmarking Matrix Multiplication (Size: %d x %d)\n", size, size);
+    printf("\n%-10s %-15s %-15s %-15s\n", "n", "gemm", "strassen", "c-w");
     
-    // Allocate
-    double** A = allocate_matrix(size, size);
-    double** B = allocate_matrix(size, size);
-    double** C_std = allocate_matrix(size, size);
-    double** C_strassen = allocate_matrix(size, size);
-    
-    srand((unsigned int)time(NULL));
-    initialize_matrix_random(A, size, size);
-    initialize_matrix_random(B, size, size);
-    
-    // --- 1. Standard Multiplication (GEMM) ---
-    printf("1. Running Standard Multiplication... ");
-    fflush(stdout);
-    double start_std = get_time();
-    matrix_multiply_standard(A, B, C_std, size, size, size);
-    double time_std = get_time() - start_std;
-    printf("Done. Time: %.4f s\n", time_std);
-    
-    // --- 2. Strassen Algorithm ---
-    printf("2. Running Strassen Algorithm... ");
-    fflush(stdout);
-    double start_str = get_time();
-    matrix_multiply_strassen(A, B, C_strassen, size);
-    double time_str = get_time() - start_str;
-    printf("Done. Time: %.4f s\n", time_str);
-    
-    // --- Verification ---
-    printf("Verifying Strassen Correctness... ");
-    if (check_correctness(C_std, C_strassen, size, size)) {
-        printf("PASSED (Result matches standard)\n");
-    } else {
-        printf("FAILED (Result mismatch)\n");
+    for (int t = 0; t < num; t++) {
+        printf("%-10d %-15.4f %-15.4f %-15.4f\n", 
+               sizes[t], 
+               gemm_times[t], 
+               strassen_times[t], 
+               cw_times[t]);
     }
 
-    // --- 3. Coppersmith-Winograd Note ---
-    // Note: A practical implementation of Coppersmith-Winograd for N=1024 is not provided
-    // because it is theoretically slower than Strassen for these dimensions due to 
-    // massive constant factors (the Galactic Algorithm problem).
-    // In a real comparison table, for N < ~10^100, Coppersmith-Winograd would be 
-    // significantly slower or run out of memory.
-    printf("3. Coppersmith-Winograd: Skipped (Impractical for N=%d, see documentation)\n", size);
-
-    // Summary Table Output
-    printf("\n--- Performance Summary (Size: %d) ---\n", size);
-    printf("GEMM (Naive):         %.4f s\n", time_std);
-    printf("Strassen:             %.4f s\n", time_str);
-    
-    // Cleanup
-    free_matrix(A, size);
-    free_matrix(B, size);
-    free_matrix(C_std, size);
-    free_matrix(C_strassen, size);
-
-    return EXIT_SUCCESS;
+    return 0;
 }

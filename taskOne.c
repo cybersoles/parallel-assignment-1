@@ -1,3 +1,7 @@
+// John Roehsler 
+// CS 4522
+// Project 1 - Task One
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -14,7 +18,7 @@ double** allocate_matrix(int rows, int cols) {
     for (int i = 0; i < rows; i++) {
         matrix[i] = (double*)malloc(cols * sizeof(double));
         if (matrix[i] == NULL) {
-            fprintf(stderr, "Error: Memory allocation failed for matrix column %d\n", i);
+            fprintf(stderr, "Error: Memory allocation failed for row %d\n", i);
             exit(EXIT_FAILURE);
         }
     }
@@ -28,7 +32,7 @@ void free_matrix(double** matrix, int rows) {
     free(matrix);
 }
 
-// Function to initialize a matrix with random values [cite: 29]
+// Make a matrix with random values 
 void initialize_matrix_random(double** matrix, int rows, int cols) {
     for (int i = 0; i < rows; i++) {
         for (int j = 0; j < cols; j++) {
@@ -37,6 +41,7 @@ void initialize_matrix_random(double** matrix, int rows, int cols) {
     }
 }
 
+// Create a matrix with zeros
 void initialize_matrix_zero(double** matrix, int rows, int cols) {
     for (int i = 0; i < rows; i++) {
         for (int j = 0; j < cols; j++) {
@@ -45,79 +50,92 @@ void initialize_matrix_zero(double** matrix, int rows, int cols) {
     }
 }
 
-// Basic matrix multiplication: C = A * B [cite: 21, 22, 26]
+// Basic matrix multiplication
 void matrix_multiply(double** A, double** B, double** C, int M, int N, int K) {
     for (int i = 0; i < M; i++) {
         for (int j = 0; j < K; j++) {
             C[i][j] = 0.0;
-            for (int n_idx = 0; n_idx < N; n_idx++) { // Changed n to n_idx to avoid confusion with dimension N
-                C[i][j] += A[i][n_idx] * B[n_idx][j]; [cite: 23]
+            for (int n = 0; n < N; n++) {
+                C[i][j] += A[i][n] * B[n][j];
             }
         }
     }
 }
 
+// Function to get current time
 double get_time() {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return tv.tv_sec + tv.tv_usec * 1e-6;
 }
 
-int validate_dimensions(int M, int N, int K) {
-    // Dimension check: 512 ~ 2048 
-    if (M < 512 || M > 2048 || N < 512 || N > 2048 || K < 512 || K > 2048) {
-        fprintf(stderr, "Error: Matrix dimensions must be between 512 and 2048\n"); // Fixed printf to fprintf
-        return 0;
-    }
-    return 1;
-}
-
-void print_matrix_sample(double** matrix, int rows, int cols, const char* name) {
-    printf("\n%s (showing top-left 4x4 corner):\n", name);
-    int display_rows = (rows < 4) ? rows : 4;
-    int display_cols = (cols < 4) ? cols : 4;
-    
-    for (int i = 0; i < display_rows; i++) {
-        for (int j = 0; j < display_cols; j++) {
-            printf("%8.4f ", matrix[i][j]);
-        }
-        printf("\n");
-    }
-}
-
 int main(int argc, char* argv[]) {
     int M, N, K;
     
+    // Parse command line arguments or use default values
     if (argc == 4) {
         M = atoi(argv[1]);
         N = atoi(argv[2]);
         K = atoi(argv[3]);
-    } else {
+    } else if (argc == 1) {
+        // Default values for testing
+        printf("Usage: %s <M> <N> <K>\n", argv[0]);
         printf("Using default values: M=1024, N=1024, K=1024\n\n");
-        M = 1024; N = 1024; K = 1024;
+        M = 1024;
+        N = 1024;
+        K = 1024;
+    } else {
+        printf("Usage: %s <M> <N> <K>\n", argv[0]);
+        printf("  M, N, K: Matrix dimensions (512 ~ 2048)\n");
+        printf("  A is M x N, B is N x K, C = A * B is M x K\n");
+        return EXIT_FAILURE;
     }
-    
-    if (!validate_dimensions(M, N, K)) return EXIT_FAILURE;
 
+
+    printf("Matrix dimensions:\n");
+    printf("  A: %d x %d\n", M, N);
+    printf("  B: %d x %d\n", N, K);
+    printf("  C: %d x %d\n", M, K);
+    
+    // Seed random number generator
     srand((unsigned int)time(NULL));
+    
+    // Allocate matrices
+    double start_alloc = get_time();
     
     double** A = allocate_matrix(M, N);
     double** B = allocate_matrix(N, K);
     double** C = allocate_matrix(M, K);
     
-    initialize_matrix_random(A, M, N); [cite: 29]
-    initialize_matrix_random(B, N, K); [cite: 29]
+    double end_alloc = get_time();
+    printf("Allocation time: %.6f seconds\n", end_alloc - start_alloc);
     
-    printf("Performing matrix multiplication...\n");
+    // Initialize matrices with random values
+    printf("Initializing matrices with random values!\n");
+    double start_init = get_time();
+    
+    initialize_matrix_random(A, M, N);
+    initialize_matrix_random(B, N, K);
+    initialize_matrix_zero(C, M, K);
+    
+    double end_init = get_time();
+    printf("Initialization time: %.6f seconds\n", end_init - start_init);
+    
+    // Perform matrix multiplication
+    printf("Performing matrix multiplication!\n");
     double start_mult = get_time();
+    
     matrix_multiply(A, B, C, M, N, K);
+    
     double end_mult = get_time();
+    double mult_time = end_mult - start_mult;
     
-    // The time taken for the matrix calculation 
-    printf("Matrix multiplication time: %f seconds\n", end_mult - start_mult);
+    printf("Allocation time: %.6f seconds\n", end_alloc - start_alloc);
+    printf("Initialization time: %.6f seconds\n", end_init - start_init);
+    printf("Matrix multiplication time: %f seconds\n", mult_time);
     
-    print_matrix_sample(C, M, K, "Matrix C Result");
-
+    
+    // Free the allocated memory
     free_matrix(A, M);
     free_matrix(B, N);
     free_matrix(C, M);
